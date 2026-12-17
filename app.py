@@ -1,25 +1,36 @@
 import os
 import io
+import json
 import base64
 import wave
 import random
+import psycopg2
+from psycopg2.extras import RealDictCursor
 from fastapi import FastAPI, Request, UploadFile, File, Form
 from fastapi.responses import HTMLResponse, Response, JSONResponse
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
-from pymongo import MongoClient
 
 app = FastAPI()
 templates = Jinja2Templates(directory="templates")
 
-# Подключение к MongoDB Atlas через переменную окружения MONGO_URI
-MONGO_URI = os.environ.get("MONGO_URI")
-if not MONGO_URI:
-    raise RuntimeError("Не задана переменная окружения MONGO_URI!")
+DATABASE_URL = os.environ.get("DATABASE_URL")
+if not DATABASE_URL:
+    raise RuntimeError("Не задана переменная окружения DATABASE_URL!")
 
-client = MongoClient(MONGO_URI)
-db = client["voice_cloner_db"]
-users_col = db["users"]
+def get_conn():
+    return psycopg2.connect(DATABASE_URL, sslmode="require")
+
+with get_conn() as conn:
+    with conn.cursor() as cur:
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                ip TEXT PRIMARY KEY,
+                data JSONB NOT NULL,
+                last_output TEXT
+            );
+        """)
+    conn.commit()
 
 def get_client_ip(request: Request) -> str:
     forwarded = request.headers.get("X-Forwarded-For")
@@ -28,19 +39,36 @@ def get_client_ip(request: Request) -> str:
     return request.client.host or "127.0.0.1"
 
 def get_or_create_user(ip: str) -> dict:
-    user = users_col.find_one({"_id": ip})
-    if not user:
-        user = {
-            "_id": ip,
-            "username": f"User_{ip}",
-            "active_voice": "voice_1",
-            "voices": {
-                "voice_1": {"name": "Голос 1", "letters": [], "audio": {}},
-                "voice_2": {"name": "Голос 2", "letters": [], "audio": {}}
+    with get_conn() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute("SELECT data FROM users WHERE ip = %s;", (ip,))
+            row = cur.fetchone()
+            if row:
+                return row["data"]
+            
+            default_data = {
+                "username": f"User_{ip}",
+                "active_voice": "voice_1",
+                "voices": {
+                    "voice_1": {"name": "Голос 1", "letters": [], "audio": {}},
+                    "voice_2": {"name": "Голос 2", "letters": [], "audio": {}}
+                }
             }
-        }
-        users_col.insert_one(user)
-    return user
+            cur.execute(
+                "INSERT INTO users (ip, data) VALUES (%s, %s);",
+                (ip, json.dumps(default_data, ensure_ascii=False))
+            )
+            conn.commit()
+            return default_data
+
+def save_user_data(ip: str, data: dict):
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE users SET data = %s WHERE ip = %s;",
+                (json.dumps(data, ensure_ascii=False), ip)
+            )
+        conn.commit()
 
 def sanitize_meta(user: dict) -> dict:
     clean_voices = {}
@@ -85,22 +113,12 @@ async def upload_letter(
     content = await audio.read()
     audio_b64 = base64.b64encode(content).decode("utf-8")
     
-    letters_list = user["voices"][voice_id].get("letters", [])
-    if letter_upper not in letters_list:
-        letters_list.append(letter_upper)
-        
-    users_col.update_one(
-        {"_id": ip},
-        {
-            "$set": {
-                f"voices.{voice_id}.letters": letters_list,
-                f"voices.{voice_id}.audio.{letter_upper}": audio_b64
-            }
-        }
-    )
+    if letter_upper not in user["voices"][voice_id]["letters"]:
+        user["voices"][voice_id]["letters"].append(letter_upper)
+    user["voices"][voice_id]["audio"][letter_upper] = audio_b64
     
-    updated_user = get_or_create_user(ip)
-    return {"status": "ok", "meta": sanitize_meta(updated_user)}
+    save_user_data(ip, user)
+    return {"status": "ok", "meta": sanitize_meta(user)}
 
 class RenameRequest(BaseModel):
     voice_id: str
@@ -111,13 +129,9 @@ async def rename_voice(request: Request, data: RenameRequest):
     ip = get_client_ip(request)
     user = get_or_create_user(ip)
     if data.voice_id in user["voices"]:
-        new_title = data.new_name.strip() or "Без названия"
-        users_col.update_one(
-            {"_id": ip},
-            {"$set": {f"voices.{data.voice_id}.name": new_title}}
-        )
-    updated_user = get_or_create_user(ip)
-    return {"status": "ok", "meta": sanitize_meta(updated_user)}
+        user["voices"][data.voice_id]["name"] = data.new_name.strip() or "Без названия"
+        save_user_data(ip, user)
+    return {"status": "ok", "meta": sanitize_meta(user)}
 
 class SynthesizeRequest(BaseModel):
     text: str
@@ -163,15 +177,21 @@ async def synthesize(request: Request, data: SynthesizeRequest):
             out_wf.writeframes(frame)
 
     result_b64 = base64.b64encode(out_buffer.getvalue()).decode("utf-8")
-    users_col.update_one({"_id": ip}, {"$set": {"last_output": result_b64}})
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE users SET last_output = %s WHERE ip = %s;", (result_b64, ip))
+        conn.commit()
 
     return {"status": "ok", "audio_url": f"/api/audio?t={random.randint(1, 999999)}"}
 
 @app.get("/api/audio")
 async def get_audio(request: Request):
     ip = get_client_ip(request)
-    user = users_col.find_one({"_id": ip})
-    if user and user.get("last_output"):
-        wav_bytes = base64.b64decode(user["last_output"])
-        return Response(content=wav_bytes, media_type="audio/wav")
+    with get_conn() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute("SELECT last_output FROM users WHERE ip = %s;", (ip,))
+            row = cur.fetchone()
+            if row and row["last_output"]:
+                wav_bytes = base64.b64decode(row["last_output"])
+                return Response(content=wav_bytes, media_type="audio/wav")
     return JSONResponse(status_code=404, content={"error": "Аудио не найдено"})
