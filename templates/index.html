@@ -1,0 +1,206 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Собственный движок клонирования голоса</title>
+    <style>
+        body { font-family: system-ui, sans-serif; background: #0f172a; color: #f8fafc; margin: 0; padding: 20px; }
+        .container { max-width: 900px; margin: 0 auto; }
+        .card { background: #1e293b; border-radius: 12px; padding: 20px; margin-bottom: 20px; border: 1px solid #334155; }
+        h1, h2, h3 { margin-top: 0; }
+        .hidden { display: none !important; }
+        .btn { background: #3b82f6; color: white; border: none; padding: 10px 18px; border-radius: 8px; cursor: pointer; font-weight: 600; }
+        .btn:hover { background: #2563eb; }
+        .btn-danger { background: #ef4444; }
+        .btn-success { background: #10b981; }
+        .checkbox-group { display: flex; flex-direction: column; gap: 12px; margin: 20px 0; }
+        .checkbox-group label { display: flex; align-items: center; gap: 10px; cursor: pointer; background: #0f172a; padding: 12px; border-radius: 8px; }
+        .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(85px, 1fr)); gap: 10px; margin-top: 15px; }
+        .letter-box { background: #0f172a; border: 1px solid #334155; border-radius: 8px; padding: 12px; text-align: center; cursor: pointer; transition: 0.2s; user-select: none; }
+        .letter-box.recorded { border-color: #10b981; background: #064e3b; }
+        .letter-box.recording { border-color: #ef4444; background: #7f1d1d; transform: scale(1.05); }
+        .letter-char { font-size: 22px; font-weight: bold; display: block; }
+        .letter-status { font-size: 11px; color: #94a3b8; }
+        .voices-row { display: flex; gap: 15px; flex-wrap: wrap; }
+        .voice-card { flex: 1; min-width: 240px; background: #0f172a; border: 2px solid #334155; border-radius: 10px; padding: 15px; cursor: pointer; }
+        .voice-card.active { border-color: #3b82f6; }
+        .voice-card input { background: transparent; border: none; border-bottom: 1px solid #475569; color: white; font-size: 16px; font-weight: bold; width: 70%; padding: 4px; }
+        .tts-box { text-align: center; }
+        textarea { width: 100%; max-width: 600px; height: 90px; background: #0f172a; border: 1px solid #334155; border-radius: 8px; color: white; padding: 12px; font-size: 16px; box-sizing: border-box; margin-bottom: 12px; }
+    </style>
+</head>
+<body>
+<div class="container">
+
+    <!-- ЭТАП 1: ПРОВЕРКИ И СОГЛАСИЯ -->
+    <div id="gate-screen" class="card">
+        <h2>Подтверждение доступа</h2>
+        <p>Перед началом работы с записью и синтезом голоса подтвердите следующие пункты:</p>
+        <div class="checkbox-group">
+            <label><input type="checkbox" id="chk-fraud"> Я подтверждаю, что не буду использовать синтезированный голос в целях мошенничества или обмана.</label>
+            <label><input type="checkbox" id="chk-robot"> Я подтверждаю, что я не робот (Проверка: 4 + 3 = 7).</label>
+            <label><input type="checkbox" id="chk-pd"> Я даю согласие на обработку и привязку моих голосовых данных к моему IP-адресу.</label>
+        </div>
+        <button class="btn" onclick="passGate()">Продолжить</button>
+    </div>
+
+    <!-- ЭТАП 2: ОСНОВНОЙ ИНТЕРФЕЙС -->
+    <div id="main-screen" class="hidden">
+        <div class="card" style="display:flex; justify-content:space-between; align-items:center;">
+            <div>
+                <h2 style="margin:0;">Профиль: <span id="user-title" style="color:#3b82f6;">User_{{ ip }}</span></h2>
+                <small style="color:#94a3b8;">Все записи автоматически сохраняются за вашим IP</small>
+            </div>
+        </div>
+
+        <!-- ПОЛЕ СИНТЕЗА ПО СЕРЕДИНЕ -->
+        <div class="card tts-box">
+            <h3>Озвучка текста вашим голосом</h3>
+            <textarea id="tts-input" placeholder="Введите текст на русском языке..."></textarea><br>
+            <button class="btn btn-success" id="synth-btn" onclick="synthesizeText()">Сгенерировать и сказать</button>
+            <p id="synth-status" style="color:#94a3b8; font-size:14px;"></p>
+            <audio id="audio-player" controls class="hidden" style="margin-top:10px; width:100%; max-width:500px;"></audio>
+        </div>
+
+        <!-- КАРТОЧКИ ГОЛОСОВ -->
+        <div class="card">
+            <h3>Ваши голоса (нажмите на карточку, чтобы выбрать)</h3>
+            <div class="voices-row" id="voices-container"></div>
+        </div>
+
+        <!-- ЯЧЕЙКИ АЛФАВИТА -->
+        <div class="card">
+            <h3>Алфавит для записи (<span id="current-voice-label">Голос 1</span>)</h3>
+            <p style="color:#94a3b8; font-size:14px;">Нажмите на ячейку буквы, чётко произнесите её (1 секунда) — запись остановится автоматически.</p>
+            <div class="grid" id="alphabet-grid"></div>
+        </div>
+    </div>
+
+</div>
+
+<script>
+    const ALPHABET = "АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ".split("");
+    let state = {{ meta | tojson }};
+    let activeVoice = state.active_voice || "voice_1";
+    let isRecording = false;
+
+    function passGate() {
+        const c1 = document.getElementById("chk-fraud").checked;
+        const c2 = document.getElementById("chk-robot").checked;
+        const c3 = document.getElementById("chk-pd").checked;
+        if (!c1 || !c2 || !c3) {
+            alert("Необходимо отметить все три пункта для продолжения!");
+            return;
+        }
+        document.getElementById("gate-screen").classList.add("hidden");
+        document.getElementById("main-screen").classList.remove("hidden");
+        renderAll();
+    }
+
+    function renderAll() {
+        renderVoices();
+        renderAlphabet();
+    }
+
+    function renderVoices() {
+        const container = document.getElementById("voices-container");
+        container.innerHTML = "";
+        for (const [vId, vData] of Object.entries(state.voices)) {
+            const card = document.createElement("div");
+            card.className = "voice-card" + (vId === activeVoice ? " active" : "");
+            card.onclick = (e) => {
+                if (e.target.tagName !== "INPUT") {
+                    activeVoice = vId;
+                    renderAll();
+                }
+            };
+            card.innerHTML = `
+                <input type="text" value="${vData.name}" onchange="renameVoice('${vId}', this.value)" title="Нажмите, чтобы изменить название">
+                <p style="margin:8px 0 0; font-size:13px; color:#94a3b8;">Записано букв: ${vData.letters.length} из ${ALPHABET.length}</p>
+            `;
+            container.appendChild(card);
+        }
+        document.getElementById("current-voice-label").innerText = state.voices[activeVoice].name;
+    }
+
+    async function renameVoice(voiceId, newName) {
+        const res = await fetch("/api/rename_voice", {
+            method: "POST",
+            headers: {"Content-Type": "application/json"},
+            body: JSON.stringify({voice_id: voiceId, new_name: newName})
+        });
+        const data = await res.json();
+        state = data.meta;
+        renderVoices();
+    }
+
+    function renderAlphabet() {
+        const grid = document.getElementById("alphabet-grid");
+        grid.innerHTML = "";
+        const recorded = state.voices[activeVoice].letters || [];
+        ALPHABET.forEach(letter => {
+            const isRec = recorded.includes(letter);
+            const box = document.createElement("div");
+            box.className = "letter-box" + (isRec ? " recorded" : "");
+            box.id = `box-${letter}`;
+            box.innerHTML = `
+                <span class="letter-char">${letter}</span>
+                <span class="letter-status">${isRec ? "Записано" : "Записать"}</span>
+            `;
+            box.onclick = () => recordLetter(letter);
+            grid.appendChild(box);
+        });
+    }
+
+    async function recordLetter(letter) {
+        if (isRecording) return;
+        isRecording = true;
+        const box = document.getElementById(`box-${letter}`);
+        box.classList.add("recording");
+        box.querySelector(".letter-status").innerText = "Говорите...";
+
+        try {
+            const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+            const audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
+            const source = audioCtx.createMediaStreamSource(stream);
+            const processor = audioCtx.createScriptProcessor(4096, 1, 1);
+            let audioData = [];
+
+            processor.onaudioprocess = (e) => {
+                audioData.push(new Float32Array(e.inputBuffer.getChannelData(0)));
+            };
+
+            source.connect(processor);
+            processor.connect(audioCtx.destination);
+
+            // Запись длится 1.1 секунды
+            setTimeout(async () => {
+                processor.disconnect();
+                source.disconnect();
+                stream.getTracks().forEach(t => t.stop());
+
+                const wavBlob = encodeWAV(audioData, 16000);
+                const formData = new FormData();
+                formData.append("letter", letter);
+                formData.append("voice_id", activeVoice);
+                formData.append("audio", wavBlob, `${letter}.wav`);
+
+                const res = await fetch("/api/upload_letter", { method: "POST", body: formData });
+                const data = await res.json();
+                state = data.meta;
+
+                isRecording = false;
+                renderAll();
+            }, 1100);
+        } catch (err) {
+            alert("Ошибка доступа к микрофону: " + err.message);
+            isRecording = false;
+            box.classList.remove("recording");
+        }
+    }
+
+    async function synthesizeText() {
+        const text = document.getElementById("tts-input").value.trim();
+        if (!text) return alert("Введите текст!");
+        const status = document.getElementById("synth-status");
