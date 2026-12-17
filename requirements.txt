@@ -2,4 +2,4 @@ fastapi
 uvicorn
 python-multipart
 jinja2
-pymongo
+psycopg2-binary
