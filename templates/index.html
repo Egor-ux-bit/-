@@ -11,9 +11,10 @@
         .card { background: #1e293b; border-radius: 12px; padding: 20px; margin-bottom: 20px; border: 1px solid #334155; }
         h1, h2, h3 { margin-top: 0; }
         .hidden { display: none !important; }
-        .btn { background: #3b82f6; color: white; border: none; padding: 10px 18px; border-radius: 8px; cursor: pointer; font-weight: 600; }
+        .btn { background: #3b82f6; color: white; border: none; padding: 10px 18px; border-radius: 8px; cursor: pointer; font-weight: 600; font-size: 15px; }
         .btn:hover { background: #2563eb; }
         .btn-success { background: #10b981; }
+        .btn-success:hover { background: #059669; }
         .checkbox-group { display: flex; flex-direction: column; gap: 12px; margin: 20px 0; }
         .checkbox-group label { display: flex; align-items: center; gap: 10px; cursor: pointer; background: #0f172a; padding: 12px; border-radius: 8px; }
         .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(85px, 1fr)); gap: 10px; margin-top: 15px; }
@@ -25,7 +26,7 @@
         .voices-row { display: flex; gap: 15px; flex-wrap: wrap; }
         .voice-card { flex: 1; min-width: 240px; background: #0f172a; border: 2px solid #334155; border-radius: 10px; padding: 15px; cursor: pointer; }
         .voice-card.active { border-color: #3b82f6; }
-        .voice-card input { background: transparent; border: none; border-bottom: 1px solid #475569; color: white; font-size: 16px; font-weight: bold; width: 70%; padding: 4px; }
+        .voice-card input { background: transparent; border: none; border-bottom: 1px solid #475569; color: white; font-size: 16px; font-weight: bold; width: 75%; padding: 4px; }
         .tts-box { text-align: center; }
         textarea { width: 100%; max-width: 600px; height: 90px; background: #0f172a; border: 1px solid #334155; border-radius: 8px; color: white; padding: 12px; font-size: 16px; box-sizing: border-box; margin-bottom: 12px; }
     </style>
@@ -42,7 +43,6 @@
             <label><input type="checkbox" id="chk-pd"> Я даю согласие на обработку и привязку моих голосовых данных к моему IP-адресу.</label>
         </div>
 
-        <!-- Официальный флажок Google reCAPTCHA -->
         <div style="margin: 15px 0;">
             <div class="g-recaptcha" data-theme="dark" data-sitekey="6Le8MkouAAAAAlZFyorkWo-XWQNjcXm8mPxQLceB"></div>
         </div>
@@ -86,24 +86,37 @@
 
 <script>
     const ALPHABET = "АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ".split("");
-    let state = {{ meta | tojson | safe }};
-    let activeVoice = state.active_voice || "voice_1";
+    let state = null;
+    let activeVoice = "voice_1";
     let isRecording = false;
 
-    document.getElementById("continue-btn").addEventListener("click", function() {
+    async function loadState() {
+        const res = await fetch("/api/state");
+        state = await res.json();
+        activeVoice = state.active_voice || "voice_1";
+    }
+
+    document.getElementById("continue-btn").addEventListener("click", async function() {
         const c1 = document.getElementById("chk-fraud").checked;
         const c2 = document.getElementById("chk-pd").checked;
-        const captchaResponse = (typeof grecaptcha !== "undefined") ? grecaptcha.getResponse() : "";
 
         if (!c1 || !c2) {
             alert("Необходимо отметить оба согласия!");
             return;
         }
+
+        if (typeof grecaptcha === "undefined") {
+            alert("Виджет Google reCAPTCHA не загрузился. Отключите блокировщик рекламы и обновите страницу.");
+            return;
+        }
+
+        const captchaResponse = grecaptcha.getResponse();
         if (!captchaResponse) {
             alert("Пожалуйста, поставьте галочку «Я не робот»!");
             return;
         }
 
+        await loadState();
         document.getElementById("gate-screen").classList.add("hidden");
         document.getElementById("main-screen").classList.remove("hidden");
         renderAll();
@@ -112,6 +125,7 @@
     document.getElementById("synth-btn").addEventListener("click", synthesizeText);
 
     function renderAll() {
+        if (!state) return;
         renderVoices();
         renderAlphabet();
     }
@@ -196,13 +210,3 @@
                 const formData = new FormData();
                 formData.append("letter", letter);
                 formData.append("voice_id", activeVoice);
-                formData.append("audio", wavBlob, `${letter}.wav`);
-
-                const res = await fetch("/api/upload_letter", { method: "POST", body: formData });
-                const data = await res.json();
-                state = data.meta;
-
-                isRecording = false;
-                renderAll();
-            }, 1100);
-        } catch (err) {
