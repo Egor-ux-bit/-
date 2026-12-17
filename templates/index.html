@@ -4,6 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Собственный движок клонирования голоса</title>
+    <script src="https://google.com" async defer></script>
     <style>
         body { font-family: system-ui, sans-serif; background: #0f172a; color: #f8fafc; margin: 0; padding: 20px; }
         .container { max-width: 900px; margin: 0 auto; }
@@ -12,7 +13,6 @@
         .hidden { display: none !important; }
         .btn { background: #3b82f6; color: white; border: none; padding: 10px 18px; border-radius: 8px; cursor: pointer; font-weight: 600; }
         .btn:hover { background: #2563eb; }
-        .btn-danger { background: #ef4444; }
         .btn-success { background: #10b981; }
         .checkbox-group { display: flex; flex-direction: column; gap: 12px; margin: 20px 0; }
         .checkbox-group label { display: flex; align-items: center; gap: 10px; cursor: pointer; background: #0f172a; padding: 12px; border-radius: 8px; }
@@ -33,16 +33,21 @@
 <body>
 <div class="container">
 
-    <!-- ЭТАП 1: ПРОВЕРКИ И СОГЛАСИЯ -->
+    <!-- ЭТАП 1: ПРОВЕРКИ И GOOGLE RECAPTCHA -->
     <div id="gate-screen" class="card">
         <h2>Подтверждение доступа</h2>
         <p>Перед началом работы с записью и синтезом голоса подтвердите следующие пункты:</p>
         <div class="checkbox-group">
             <label><input type="checkbox" id="chk-fraud"> Я подтверждаю, что не буду использовать синтезированный голос в целях мошенничества или обмана.</label>
-            <label><input type="checkbox" id="chk-robot"> Я подтверждаю, что я не робот (Проверка: 4 + 3 = 7).</label>
             <label><input type="checkbox" id="chk-pd"> Я даю согласие на обработку и привязку моих голосовых данных к моему IP-адресу.</label>
         </div>
-        <button class="btn" onclick="passGate()">Продолжить</button>
+
+        <!-- Официальный флажок Google reCAPTCHA -->
+        <div style="margin: 15px 0;">
+            <div class="g-recaptcha" data-theme="dark" data-sitekey="6Le8MkouAAAAAlZFyorkWo-XWQNjcXm8mPxQLceB"></div>
+        </div>
+
+        <button class="btn" id="continue-btn" type="button">Продолжить</button>
     </div>
 
     <!-- ЭТАП 2: ОСНОВНОЙ ИНТЕРФЕЙС -->
@@ -58,7 +63,7 @@
         <div class="card tts-box">
             <h3>Озвучка текста вашим голосом</h3>
             <textarea id="tts-input" placeholder="Введите текст на русском языке..."></textarea><br>
-            <button class="btn btn-success" id="synth-btn" onclick="synthesizeText()">Сгенерировать и сказать</button>
+            <button class="btn btn-success" id="synth-btn" type="button">Сгенерировать и сказать</button>
             <p id="synth-status" style="color:#94a3b8; font-size:14px;"></p>
             <audio id="audio-player" controls class="hidden" style="margin-top:10px; width:100%; max-width:500px;"></audio>
         </div>
@@ -81,22 +86,30 @@
 
 <script>
     const ALPHABET = "АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ".split("");
-    let state = {{ meta | tojson }};
+    let state = {{ meta | tojson | safe }};
     let activeVoice = state.active_voice || "voice_1";
     let isRecording = false;
 
-    function passGate() {
+    document.getElementById("continue-btn").addEventListener("click", function() {
         const c1 = document.getElementById("chk-fraud").checked;
-        const c2 = document.getElementById("chk-robot").checked;
-        const c3 = document.getElementById("chk-pd").checked;
-        if (!c1 || !c2 || !c3) {
-            alert("Необходимо отметить все три пункта для продолжения!");
+        const c2 = document.getElementById("chk-pd").checked;
+        const captchaResponse = (typeof grecaptcha !== "undefined") ? grecaptcha.getResponse() : "";
+
+        if (!c1 || !c2) {
+            alert("Необходимо отметить оба согласия!");
             return;
         }
+        if (!captchaResponse) {
+            alert("Пожалуйста, поставьте галочку «Я не робот»!");
+            return;
+        }
+
         document.getElementById("gate-screen").classList.add("hidden");
         document.getElementById("main-screen").classList.remove("hidden");
         renderAll();
-    }
+    });
+
+    document.getElementById("synth-btn").addEventListener("click", synthesizeText);
 
     function renderAll() {
         renderVoices();
@@ -174,7 +187,6 @@
             source.connect(processor);
             processor.connect(audioCtx.destination);
 
-            // Запись длится 1.1 секунды
             setTimeout(async () => {
                 processor.disconnect();
                 source.disconnect();
@@ -194,13 +206,3 @@
                 renderAll();
             }, 1100);
         } catch (err) {
-            alert("Ошибка доступа к микрофону: " + err.message);
-            isRecording = false;
-            box.classList.remove("recording");
-        }
-    }
-
-    async function synthesizeText() {
-        const text = document.getElementById("tts-input").value.trim();
-        if (!text) return alert("Введите текст!");
-        const status = document.getElementById("synth-status");
